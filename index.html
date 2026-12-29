@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="발자국 찾기">
-<script>window.CFG = {"locked": true, "gpu": "model.gpu.enc?v=954d63f295", "cpu": "cpu-model.enc?v=a276a56c5c", "wasm": "cpu-wasm.gz?v=67619cf823"};</script>
+<script>window.CFG = {"locked": true, "gpu": "model.gpu.enc?v=fed842242b", "cpu": "cpu-model.enc?v=871254a5d0", "wasm": "cpu-wasm.gz?v=67619cf823"};</script>
 <style>
 :root{--bg:#1c1a17;--panel:#282521;--line:#443f38;--text:#f3efe8;--sub:#b9b1a4;--mark:#ffc23d;--on:#231a02}
 *{box-sizing:border-box}
@@ -262,7 +262,10 @@ async function create(bytes, size, useHalf) {
     const im = new Uint8Array(size * size * 4);
     for (let y = 0, i = 0; y < size; y++) for (let x = 0; x < size; x++) { for (let c = 0; c < 3; c++) im[i++] = x * 7 + y * 13 + c * 50 + (x * y >> 5) & 255; im[i++] = 255; }
     const r = await raws(im), ref = net.check[size]; let worst = 0;
-    ref.forEach(([l, i, v]) => { const d = Math.abs(r[l].cls[i] - v); worst = Math.max(worst, Number.isFinite(d) ? d : 1e9); });
+    ref.forEach(([l, i, p, ...b]) => {
+      const d = Math.max(4 * Math.abs(1 / (1 + Math.exp(-r[l].cls[i])) - p), ...b.map((v, k) => Math.abs(r[l].box[i * 4 + k] - v) / Math.max(1, Math.abs(v))));
+      worst = Math.max(worst, Number.isFinite(d) ? d : 1e9);
+    });
     return worst;
   }
   return {detect, raws, check, f16, megabytes: Math.round((total + data.byteLength + ibuf.size) / 1048576), destroy() { bufs.forEach(b => b.destroy()); dev.destroy(); }};
@@ -384,7 +387,7 @@ async function load(onProgress) {
     const net = await FootGPU.create(bytes, SIZE, params.has("f16"));
     session = net; sealed = null; engine = "GPU";
     const off = await limit(net.check(), 60000);    // PC에서 구해 둔 답과 비교한다
-    if (!(off < .5)) throw new Error("GPU 계산 결과가 다름 (" + off.toFixed(2) + ")");
+    if (!(off < .1)) throw new Error("GPU 계산 결과가 다름 (" + off.toFixed(3) + ")");
     return net;
   }
   /* GPU를 못 쓰는 기기에서만 CPU용 파일을 따로 받는다 */
