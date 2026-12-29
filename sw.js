@@ -1,0 +1,26 @@
+/* 앱 화면은 저장해 둔 것을 먼저 쓴다. 새 버전은 큰 파일까지 다 받은 뒤에만 바뀐다 */
+const VERSION = "footprint-1ccf947540", BIG = "footprint-big", BIG_FILES = ["model_1280.enc?v=c857ef2e7c", "ort-wasm.gz?v=b3dbd488c1"];
+const SHELL = ["./", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png",
+  "ort.webgpu.min.js", "ort-wasm-simd-threaded.asyncify.mjs"];
+self.addEventListener("install", e => e.waitUntil((async () => {
+  const c = await caches.open(VERSION);
+  await c.addAll(SHELL.map(u => new Request(u, {cache: "reload"})));
+  const big = await caches.open(BIG);
+  if ((await big.keys()).length)
+    for (const u of BIG_FILES) if (!(await big.match(u))) await big.add(new Request(u, {cache: "reload"}));
+  await self.skipWaiting();
+})()));
+self.addEventListener("activate", e => e.waitUntil((async () => {
+  for (const k of await caches.keys()) if (k.startsWith("footprint-") && k !== VERSION && k !== BIG) await caches.delete(k);
+  const big = await caches.open(BIG), keep = new Set(BIG_FILES.map(u => new URL(u, self.registration.scope).href));
+  for (const q of await big.keys()) if (!keep.has(q.url)) await big.delete(q);
+  await self.clients.claim();
+})()));
+self.addEventListener("fetch", e => {
+  if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
+  e.respondWith((async () => {
+    const c = await caches.open(VERSION);
+    const hit = e.request.mode === "navigate" ? await c.match("./") : await c.match(e.request);
+    return hit || fetch(e.request);
+  })());
+});
