@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="발자국 찾기">
-<script>window.CFG = {"locked": true, "model": "model.enc?v=1c398ccc71", "wasm": "ort-wasm.gz?v=b3dbd488c1"};</script>
+<script>window.CFG = {"locked": true, "gpu": "model.gpu.enc?v=954d63f295", "cpu": "cpu-model.enc?v=a276a56c5c", "wasm": "cpu-wasm.gz?v=67619cf823"};</script>
 <style>
 :root{--bg:#1c1a17;--panel:#282521;--line:#443f38;--text:#f3efe8;--sub:#b9b1a4;--mark:#ffc23d;--on:#231a02}
 *{box-sizing:border-box}
@@ -81,19 +81,207 @@ button:focus-visible,.btn:focus-within,input:focus-visible{outline:3px solid #ff
     <label id="pick" class="btn off">사진 고르기<input id="file" type="file" accept="image/*"></label>
   </div>
 </div>
-<script src="ort.webgpu.min.js"></script>
+<script>
+/* 이 모델만 계산하는 작은 WebGPU 실행기. 텐서는 채널 4개씩 묶어 vec4로 저장한다: [묶음][y][x] */
+"use strict";
+window.FootGPU = (() => {
+const HEAD = `
+struct P { iw: u32, ih: u32, ow: u32, oh: u32, ic: u32, oc: u32, io: u32, jo: u32, oo: u32, w: u32, b: u32, x: u32, f: f32, g: f32, h: f32, k: f32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> o: array<vec4<T>>;
+@group(0) @binding(2) var<storage, read> a: array<vec4<T>>;
+`;
+const WEIGHTS = `@group(0) @binding(3) var<storage, read> w: array<vec4<T>>;
+`;
+const act = on => on ? "s = s / (T4(1) + exp(-clamp(s, T4(-10), T4(10)))); " : "";
+const SRC = {
+  input: () => `struct P { iw: u32, ih: u32, ow: u32, oh: u32, ic: u32, oc: u32, io: u32, jo: u32, oo: u32, w: u32, b: u32, x: u32, f: f32, g: f32, h: f32, k: f32 };
+@group(0) @binding(0) var<uniform> p: P;
+@group(0) @binding(1) var<storage, read_write> o: array<vec4<T>>;
+@group(0) @binding(2) var<storage, read> a: array<u32>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  let i = g.y * p.ow + g.x; let c = unpack4x8unorm(a[i]); o[p.oo + i] = T4(vec4<f32>(c.rgb, 0.0));
+}`,
+  conv: (k, s, act1) => HEAD + WEIGHTS + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  var s = w[p.b + g.z]; let n = p.iw * p.ih; var q = p.w + g.z * p.ic * ${k * k * 4}u;
+${k === 1 ? `  var r = p.io + g.y * p.iw + g.x;
+  for (var c = 0u; c < p.ic; c++) { let v = a[r]; s += w[q] * v.x + w[q + 1u] * v.y + w[q + 2u] * v.z + w[q + 3u] * v.w; q += 4u; r += n; }`
+: `  let cx = i32(g.x * ${s}u) - 1; let cy = i32(g.y * ${s}u) - 1; var r = p.io;
+  for (var c = 0u; c < p.ic; c++) {
+    for (var y = 0; y < 3; y++) { let yy = cy + y; if (yy < 0 || yy >= i32(p.ih)) { q += 12u; continue; }
+      for (var x = 0; x < 3; x++) { let xx = cx + x;
+        if (xx >= 0 && xx < i32(p.iw)) { let v = a[r + u32(yy) * p.iw + u32(xx)]; s += w[q] * v.x + w[q + 1u] * v.y + w[q + 2u] * v.z + w[q + 3u] * v.w; }
+        q += 4u; } }
+    r += n; }`}
+  ${act(act1)}o[p.oo + (g.z * p.oh + g.y) * p.ow + g.x] = s;
+}`,
+  dw: (s, act1) => HEAD + WEIGHTS + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  var s = w[p.b + g.z]; let q = p.w + g.z * 9u; let r = p.io + g.z * p.iw * p.ih;
+  let cx = i32(g.x * ${s}u) - 1; let cy = i32(g.y * ${s}u) - 1;
+  for (var y = 0; y < 3; y++) { let yy = cy + y; if (yy < 0 || yy >= i32(p.ih)) { continue; }
+    for (var x = 0; x < 3; x++) { let xx = cx + x; if (xx >= 0 && xx < i32(p.iw)) { s += w[q + u32(y * 3 + x)] * a[r + u32(yy) * p.iw + u32(xx)]; } } }
+  ${act(act1)}o[p.oo + (g.z * p.oh + g.y) * p.ow + g.x] = s;
+}`,
+  add: () => HEAD + `@group(0) @binding(3) var<storage, read> b: array<vec4<T>>;
+@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  let i = (g.z * p.oh + g.y) * p.ow + g.x; o[p.oo + i] = a[p.io + i] + b[p.jo + i];
+}`,
+  copy: () => HEAD + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  let i = (g.z * p.oh + g.y) * p.ow + g.x; o[p.oo + i] = a[p.io + i];
+}`,
+  up: () => HEAD + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  o[p.oo + (g.z * p.oh + g.y) * p.ow + g.x] = a[p.io + (g.z * p.ih + g.y / 2u) * p.iw + g.x / 2u];
+}`,
+  pool: () => HEAD + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  let x0 = max(i32(g.x) - 2, 0); let x1 = min(i32(g.x) + 2, i32(p.iw) - 1); let y0 = max(i32(g.y) - 2, 0); let y1 = min(i32(g.y) + 2, i32(p.ih) - 1);
+  let r = p.io + g.z * p.iw * p.ih; var m = a[r + g.y * p.iw + g.x];
+  for (var y = y0; y <= y1; y++) { for (var x = x0; x <= x1; x++) { m = max(m, a[r + u32(y) * p.iw + u32(x)]); } }
+  o[p.oo + (g.z * p.oh + g.y) * p.ow + g.x] = m;
+}`,
+  /* 어텐션: 위치마다 다른 모든 위치와의 관련도를 구해 값을 섞는다. 정밀도를 위해 f32로 계산 */
+  attn: (kd, hd) => HEAD + `@compute @workgroup_size(8, 8) fn main(@builtin(global_invocation_id) g: vec3<u32>) {
+  if (g.x >= p.ow || g.y >= p.oh) { return; }
+  let n = p.iw * p.ih; let q = p.io + g.z * ${2 * kd + hd}u * n; let k = q + ${kd}u * n; let v = k + ${kd}u * n; let i = g.y * p.iw + g.x;
+  var Q: array<vec4<f32>, ${kd}>; for (var c = 0u; c < ${kd}u; c++) { Q[c] = vec4<f32>(a[q + c * n + i]) * p.f; }
+  var m = -1e30;
+  for (var j = 0u; j < n; j++) { var d = 0.0; for (var c = 0u; c < ${kd}u; c++) { d += dot(Q[c], vec4<f32>(a[k + c * n + j])); } m = max(m, d); }
+  var t = 0.0; var S: array<vec4<f32>, ${hd}>;
+  for (var j = 0u; j < n; j++) { var d = 0.0; for (var c = 0u; c < ${kd}u; c++) { d += dot(Q[c], vec4<f32>(a[k + c * n + j])); }
+    let e = exp(d - m); if (e > 1e-7) { t += e; for (var c = 0u; c < ${hd}u; c++) { S[c] += e * vec4<f32>(a[v + c * n + j]); } } }
+  for (var c = 0u; c < ${hd}u; c++) { o[p.oo + (g.z * ${hd}u + c) * n + i] = T4(S[c] / t); }
+}`
+};
+
+function half(h) {
+  const s = h & 0x8000 ? -1 : 1, e = h >> 10 & 31, f = h & 1023;
+  return e === 0 ? s * f * 2 ** -24 : e === 31 ? (f ? NaN : s * Infinity) : s * (1 + f / 1024) * 2 ** (e - 15);
+}
+const c4 = n => Math.ceil(n / 4);
+
+/* bytes: [json 길이 u32][json][4바이트 맞춤][f16 가중치] */
+async function create(bytes, size, useHalf) {
+  const adapter = await navigator.gpu.requestAdapter({powerPreference: "high-performance"});
+  if (!adapter) throw new Error("GPU를 찾지 못함");
+  const f16 = useHalf && adapter.features.has("shader-f16");
+  const dev = await adapter.requestDevice({requiredFeatures: f16 ? ["shader-f16"] : []});
+  let dead = null; const lost = new Promise((_, no) => dev.lost.then(i => { dead = "GPU 연결 끊김: " + (i.message || i.reason); no(new Error(dead)); })); lost.catch(() => {});
+  dev.pushErrorScope("validation"); dev.pushErrorScope("out-of-memory");
+  const E = f16 ? 2 : 4, V = 4 * E;
+  const len = new DataView(bytes.buffer, bytes.byteOffset).getUint32(0, true), net = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + len)));
+  const at = bytes.byteOffset + (4 + len + 3 & ~3), raw = new Uint16Array(bytes.buffer.slice(at, bytes.byteOffset + bytes.byteLength));
+  const S = GPUBufferUsage.STORAGE, D = GPUBufferUsage.COPY_DST, C = GPUBufferUsage.COPY_SRC;
+  let data = raw;
+  if (!f16) { data = new Float32Array(raw.length); for (let i = 0; i < raw.length; i++) data[i] = half(raw[i]); }
+  const wbuf = dev.createBuffer({size: data.byteLength, usage: S | D}); dev.queue.writeBuffer(wbuf, 0, data);
+
+  /* 텐서마다 크기를 구하고, 더 이상 쓰지 않는 메모리는 바로 재사용한다 */
+  const T = net.tensors.map(([ch, st]) => ({ch: c4(ch), w: size / st, h: size / st, last: -1, buf: null, off: 0, root: null}));
+  const root = t => t.root ? root(t.root) : t;
+  net.ops.forEach(q => { if (q.t === "slice") { T[q.o].root = T[q.i[0]]; T[q.o].off = c4(q.from); } });
+  net.ops.forEach((q, n) => q.i.forEach(i => { root(T[i]).last = n; }));
+  net.out.forEach(l => l.slice(1).forEach(i => { root(T[i]).last = 1e9; }));
+  const free = []; let total = 0; const bufs = [];
+  const take = need => {
+    let best = -1;
+    free.forEach((b, i) => { if (b.size >= need && (best < 0 || b.size < free[best].size)) best = i; });
+    if (best >= 0) return free.splice(best, 1)[0];
+    const b = dev.createBuffer({size: need, usage: S | C}); bufs.push(b); total += need; return b;
+  };
+  const cache = {}, steps = [];
+  const pipe = key => cache[key] = cache[key] || (() => {
+    const [n, ...r] = key.split(","), code = (f16 ? "enable f16;\nalias T = f16; alias T4 = vec4<f16>;\n" : "alias T = f32; alias T4 = vec4<f32>;\n") + SRC[n](...r.map(Number));
+    return dev.createComputePipelineAsync({layout: "auto", compute: {module: dev.createShaderModule({code}), entryPoint: "main"}});
+  })();
+  const offset = t => { let o = 0; for (let x = t; x.root; x = x.root) o += x.off * t.w * t.h; return o; };
+  const push = async (key, o, a, b, v, groups) => {
+    const u = new ArrayBuffer(64), U = new Uint32Array(u), F = new Float32Array(u);
+    U.set([v.iw || o.w, v.ih || o.h, o.w, o.h, v.ic || 0, v.oc || 0, v.io || 0, v.jo || 0, v.oo || 0, v.w || 0, v.b || 0, 0]); F[12] = v.f || 0;
+    const ub = dev.createBuffer({size: 64, usage: GPUBufferUsage.UNIFORM | D}); dev.queue.writeBuffer(ub, 0, u); bufs.push(ub);
+    const pl = await pipe(key), list = [ub, root(o).buf, a]; if (b) list.push(b);
+    steps.push([pl, dev.createBindGroup({layout: pl.getBindGroupLayout(0), entries: list.map((x, i) => ({binding: i, resource: {buffer: x}}))}), Math.ceil(o.w / 8), Math.ceil(o.h / 8), groups]);
+  };
+  const ibuf = dev.createBuffer({size: size * size * 4, usage: S | D}); bufs.push(ibuf);
+  T[net.in].buf = take(T[net.in].ch * size * size * V);
+  await push("input", T[net.in], ibuf, null, {}, 1);
+  for (let n = 0; n < net.ops.length; n++) {
+    const q = net.ops[n], o = T[q.o], A = T[q.i[0]];
+    if (q.t !== "slice") {
+      o.buf = take(o.ch * o.w * o.h * V);
+      const a = root(A).buf, v = {iw: A.w, ih: A.h, ic: A.ch, io: offset(A)};
+      if (q.t === "conv") await push(q.dw ? `dw,${q.s},${q.act}` : `conv,${q.k},${q.s},${q.act}`, o, a, wbuf, {...v, w: q.w, b: q.b}, o.ch);
+      else if (q.t === "add") await push("add", o, a, root(T[q.i[1]]).buf, {...v, jo: offset(T[q.i[1]])}, o.ch);
+      else if (q.t === "cat") { let c = 0; for (const i of q.i) { const x = T[i]; await push("copy", o, root(x).buf, null, {io: offset(x), oo: c * o.w * o.h}, x.ch); c += x.ch; } }
+      else if (q.t === "attn") await push(`attn,${q.kd / 4},${q.hd / 4}`, o, a, null, {...v, f: q.f}, q.heads);
+      else await push(q.t, o, a, null, v, o.ch);
+    }
+    for (const x of T) if (!x.root && x.buf && x.last === n) { free.push(x.buf); x.last = -2; }
+    if (root(o).last === -1) { free.push(o.buf); o.last = -2; }
+  }
+  let bytesOut = 0;
+  const outs = net.out.map(([st, b, c]) => { const g = size / st, r = {st, g, bt: T[b], ct: T[c], bo: bytesOut, co: bytesOut + g * g * V}; bytesOut += 2 * g * g * V; return r; });
+  const back = dev.createBuffer({size: bytesOut, usage: D | GPUBufferUsage.MAP_READ}); bufs.push(back);
+  const oom = await dev.popErrorScope(), bad = await dev.popErrorScope();
+  if (oom || bad) throw new Error((oom ? "GPU 메모리 부족: " : "GPU 설정 오류: ") + (oom || bad).message.slice(0, 120));
+
+  /* rgba: size x size 크기의 8비트 RGBA 픽셀 -> 단계별 [박스 4개], [확신도 원값] */
+  async function raws(rgba) {
+    if (dead) throw new Error(dead);
+    dev.queue.writeBuffer(ibuf, 0, rgba);
+    const e = dev.createCommandEncoder(), ps = e.beginComputePass();
+    for (const [pl, bg, x, y, z] of steps) { ps.setPipeline(pl); ps.setBindGroup(0, bg); ps.dispatchWorkgroups(x, y, z); }
+    ps.end();
+    for (const r of outs) { const n = r.g * r.g * V; e.copyBufferToBuffer(r.bt.buf, 0, back, r.bo, n); e.copyBufferToBuffer(r.ct.buf, 0, back, r.co, n); }
+    dev.queue.submit([e.finish()]);
+    await Promise.race([back.mapAsync(GPUMapMode.READ), lost]);
+    const m = back.getMappedRange(), out = outs.map(r => {
+      const rd = o => { const k = r.g * r.g * 4; if (!f16) return new Float32Array(m, o, k).slice(); const h = new Uint16Array(m, o, k), f = new Float32Array(k); for (let i = 0; i < k; i++) f[i] = half(h[i]); return f; };
+      const c = rd(r.co), one = new Float32Array(r.g * r.g); for (let i = 0; i < one.length; i++) one[i] = c[i * 4];
+      return {st: r.st, g: r.g, box: rd(r.bo), cls: one};
+    });
+    back.unmap();
+    return out;
+  }
+  const L = -2.95;                                  // 확신도 5%에 해당하는 원값
+  async function detect(rgba) {
+    const res = [];
+    for (const {st, g, box, cls} of await raws(rgba)) for (let i = 0; i < cls.length; i++) if (cls[i] > L) {
+      const x = i % g + .5, y = (i / g | 0) + .5, b = i * 4;
+      res.push([(x - box[b]) * st, (y - box[b + 1]) * st, (x + box[b + 2]) * st, (y + box[b + 3]) * st, 1 / (1 + Math.exp(-cls[i]))]);
+    }
+    return res;
+  }
+  /* 변환할 때 PC에서 구해 둔 답과 비교해, 이 폰의 GPU가 제대로 계산하는지 확인한다 */
+  async function check() {
+    const im = new Uint8Array(size * size * 4);
+    for (let y = 0, i = 0; y < size; y++) for (let x = 0; x < size; x++) { for (let c = 0; c < 3; c++) im[i++] = x * 7 + y * 13 + c * 50 + (x * y >> 5) & 255; im[i++] = 255; }
+    const r = await raws(im), ref = net.check[size]; let worst = 0;
+    ref.forEach(([l, i, v]) => { const d = Math.abs(r[l].cls[i] - v); worst = Math.max(worst, Number.isFinite(d) ? d : 1e9); });
+    return worst;
+  }
+  return {detect, raws, check, f16, megabytes: Math.round((total + data.byteLength + ibuf.size) / 1048576), destroy() { bufs.forEach(b => b.destroy()); dev.destroy(); }};
+}
+return {create};
+})();
+</script>
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
 /* 폰마다 GPU가 버티는 크기가 달라서, 큰 것부터 써 보고 안 되면 한 단계씩 낮춘다. 찾은 단계는 기기에 기억한다 */
-const STEPS = [["webgpu", 1280], ["webgpu", 960], ["webgpu", 800], ["webgpu", 640], ["wasm", 640]];
+const STEPS = [["webgpu", 1280], ["webgpu", 960], ["webgpu", 640], ["wasm", 640]];
 const mem = {
   get(k) { try { return localStorage.getItem("fp-" + k); } catch (e) { return null; } },
   set(k, v) { try { v === null ? localStorage.removeItem("fp-" + k) : localStorage.setItem("fp-" + k, v); } catch (e) {} }
 };
-const forced = [640, 800, 960, 1280].includes(+params.get("size")) ? +params.get("size") : 0;   // ?size=960 처럼 직접 정하기
+const forced = [640, 960, 1280].includes(+params.get("size")) ? +params.get("size") : 0;   // ?size=960 처럼 직접 정하기
 const pinned = params.has("cpu") || forced;
-if (params.has("reset") || mem.get("model") !== CFG.model) { mem.set("step", null); mem.set("busy", null); mem.set("error", null); mem.set("model", CFG.model); }
+if (params.has("reset") || mem.get("model") !== CFG.gpu) { mem.set("step", null); mem.set("busy", null); mem.set("error", null); mem.set("model", CFG.gpu); }
 let step = Math.min(STEPS.length - 1, +mem.get("step") || 0);
 if (!pinned && mem.get("busy") !== null) {          // 지난번에 분석하다가 페이지가 통째로 죽었다
   step = Math.min(STEPS.length - 1, Math.max(step, +mem.get("busy") + 1));
@@ -109,7 +297,7 @@ document.addEventListener("visibilitychange", () => busy(!document.hidden && mod
 function stepDown(e, again) {
   busy(false);
   if (pinned || step >= STEPS.length - 1) return false;
-  mem.set("error", EP + " " + SIZE + ": " + String(e && e.message || e).slice(0, 160)); mem.set("step", step + 1);
+  mem.set("error", EP + " " + SIZE + ": " + String(e && e.message || e).slice(0, 160)); mem.set("step", /찾지 못함/.test(e && e.message) ? STEPS.length - 1 : step + 1);
   try { sessionStorage.setItem("fp-again", again); } catch (x) {}
   stopCamera(); setMode("idle"); say("이 폰에 맞는 설정을 찾고 있어요. 잠시만 기다려 주세요.");
   setTimeout(() => location.reload(), 300);
@@ -184,31 +372,41 @@ async function unlock(b) {
   return out;
 }
 
+function script(src) {
+  return new Promise((ok, no) => { const e = document.createElement("script"); e.src = src; e.onload = ok; e.onerror = () => no(new Error("처음 한 번은 인터넷에 연결해서 열어 주세요")); document.head.append(e); });
+}
 async function load(onProgress) {
   if (session) return session;
-  if (!ort.env.wasm.wasmBinary) {
-    const z = await download(CFG.wasm, p => onProgress(p * .45));
-    ort.env.wasm.wasmBinary = await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
-    ort.env.wasm.wasmPaths = {mjs: new URL("ort-wasm-simd-threaded.asyncify.mjs", location.href).href};
+  if (EP === "webgpu") {
+    sealed = sealed || await download(CFG.gpu, onProgress);
+    const bytes = LOCKED ? await unlock(sealed) : sealed;
+    busy(true); gpuWork = true;
+    const net = await FootGPU.create(bytes, SIZE, params.has("f16"));
+    session = net; sealed = null; engine = "GPU";
+    const off = await limit(net.check(), 60000);    // PC에서 구해 둔 답과 비교한다
+    if (!(off < .5)) throw new Error("GPU 계산 결과가 다름 (" + off.toFixed(2) + ")");
+    return net;
   }
-  sealed = sealed || await download(CFG.model, p => onProgress(.45 + p * .55));
-  const bytes = LOCKED ? await unlock(sealed) : sealed;
-  busy(true);
-  const s = await ort.InferenceSession.create(bytes.slice(), {executionProviders: [EP], graphOptimizationLevel: "all",
+  /* GPU를 못 쓰는 기기에서만 CPU용 파일을 따로 받는다 */
+  if (!window.ort) await script("ort.wasm.min.js");
+  if (!ort.env.wasm.wasmBinary) {
+    if (!window.DecompressionStream) throw new Error("브라우저가 오래됐어요. 휴대폰을 업데이트해 주세요");
+    const z = await download(CFG.wasm, p => onProgress(p * .3));
+    ort.env.wasm.wasmBinary = await new Response(new Blob([z]).stream().pipeThrough(new DecompressionStream("gzip"))).arrayBuffer();
+    ort.env.wasm.wasmPaths = {mjs: new URL("ort-wasm-simd-threaded.mjs", location.href).href};
+  }
+  sealed = sealed || await download(CFG.cpu, p => onProgress(.3 + p * .7));
+  const s = await ort.InferenceSession.create(LOCKED ? await unlock(sealed) : sealed, {executionProviders: ["wasm"], graphOptimizationLevel: "all",
     freeDimensionOverrides: {batch: 1, height: SIZE, width: SIZE}});
-  engine = EP === "webgpu" ? "GPU" : "CPU"; session = s; sealed = null;
-  await run(new Float32Array(3 * SIZE * SIZE));       // 첫 실행은 느리므로 미리 한 번 돌려 둔다
-  return s;
+  engine = "CPU"; sealed = null;
+  return session = s;
 }
+let gpuWork = false;                               // GPU 준비 중에 난 오류인지 구분
 
 /* GPU가 멈추면 오류 없이 끝나지 않을 때가 있어 시간 제한을 둔다 */
-let runs = 0;                                      // 첫 실행은 준비 때문에 오래 걸릴 수 있다
-async function run(data) {
-  const job = session.run({[session.inputNames[0]]: new ort.Tensor("float32", data, [1, 3, SIZE, SIZE])});
-  if (EP !== "webgpu") return job;
+async function limit(job, ms) {
   let t;
-  const limit = new Promise((_, no) => { t = setTimeout(() => no(new Error("GPU가 응답하지 않음")), runs++ ? 15000 : 45000); });
-  try { return await Promise.race([job, limit]); } finally { clearTimeout(t); }
+  try { return await Promise.race([job, new Promise((_, no) => { t = setTimeout(() => no(new Error("GPU가 응답하지 않음")), ms); })]); } finally { clearTimeout(t); }
 }
 
 /* 원본 비율을 지키며 정사각형에 넣고(남는 곳은 회색) 모델 입력으로 바꾼다 */
@@ -216,7 +414,7 @@ function prepare(src, sw, sh, size) {
   let k = scratch[size];
   if (!k) {
     const c = document.createElement("canvas"); c.width = c.height = size;
-    k = scratch[size] = {ctx: c.getContext("2d", {willReadFrequently: true}), data: new Float32Array(3 * size * size)};
+    k = scratch[size] = {ctx: c.getContext("2d", {willReadFrequently: true}), data: EP === "wasm" ? new Float32Array(3 * size * size) : null};
   }
   const s = Math.min(size / sw, size / sh), w = Math.round(sw * s), h = Math.round(sh * s);
   const px = (size - w) >> 1, py = (size - h) >> 1, n = size * size;
@@ -224,6 +422,7 @@ function prepare(src, sw, sh, size) {
   k.ctx.imageSmoothingQuality = "high";
   k.ctx.drawImage(src, px, py, w, h);
   const d = k.ctx.getImageData(0, 0, size, size).data, f = k.data;
+  if (!f) return {rgba: d, s, px, py};
   for (let i = 0, j = 0; i < n; i++, j += 4) { f[i] = d[j] / 255; f[i + n] = d[j + 1] / 255; f[i + 2 * n] = d[j + 2] / 255; }
   return {f, s, px, py};
 }
@@ -235,19 +434,19 @@ function overlap(a, b) {
   return i / ((a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - i);
 }
 
-/* 모델 출력 -> [x0, y0, x1, y1, 확신도] (원본 사진 좌표) */
-function decode(t, p, sw, sh) {
-  const v = t.data, [, a, b] = t.dims, out = [];
-  if (b === 6) {                                   // YOLO26: 이미 정리된 박스 [x0 y0 x1 y1 확신도 종류]
-    for (let i = 0; i < a; i++) if (v[i * 6 + 4] >= 0.05) out.push(Array.from(v.subarray(i * 6, i * 6 + 5)));
-  } else {                                         // YOLOv8/11 형식 [cx cy w h 확신도]
-    for (let i = 0; i < b; i++) {
-      const c = v[4 * b + i];
-      if (c < 0.05) continue;
-      const x = v[i], y = v[b + i], w = v[2 * b + i] / 2, h = v[3 * b + i] / 2;
-      out.push([x - w, y - h, x + w, y + h, c]);
-    }
+/* CPU 모델 출력 [cx cy w h 확신도] -> 박스 목록 */
+function decode(t) {
+  const v = t.data, b = t.dims[2], out = [];
+  for (let i = 0; i < b; i++) {
+    const c = v[4 * b + i];
+    if (c < 0.05) continue;
+    const x = v[i], y = v[b + i], w = v[2 * b + i] / 2, h = v[3 * b + i] / 2;
+    out.push([x - w, y - h, x + w, y + h, c]);
   }
+  return out;
+}
+/* 겹친 박스를 정리하고 원본 사진 좌표로 바꾼다: [x0, y0, x1, y1, 확신도] */
+function tidy(out, p, sw, sh) {
   out.sort((m, n) => n[4] - m[4]);
   const keep = [];
   for (const o of out) if (!keep.some(q => overlap(q, o) > 0.6)) keep.push(o);
@@ -258,9 +457,10 @@ function decode(t, p, sw, sh) {
 /* 한 번에 하나씩만 실행한다 */
 function detect(src, sw, sh) {
   const job = chain.then(async () => {
-    const s = session, p = prepare(src, sw, sh, SIZE);
-    const r = await run(p.f);
-    return decode(r[s.outputNames[0]], p, sw, sh);
+    const p = prepare(src, sw, sh, SIZE);
+    if (EP === "webgpu") return tidy(await limit(session.detect(p.rgba), 15000), p, sw, sh);
+    const r = await session.run({[session.inputNames[0]]: new ort.Tensor("float32", p.f, [1, 3, SIZE, SIZE])});
+    return tidy(decode(r[session.outputNames[0]]), p, sw, sh);
   });
   chain = job.catch(() => {});
   return job;
@@ -391,7 +591,7 @@ async function offlineStatus() {
   try {
     await Promise.race([navigator.serviceWorker.ready, new Promise((_, no) => setTimeout(no, 15000))]);
     const c = await store();
-    ok = !!(c && await c.match(CFG.model) && await c.match(CFG.wasm) && await caches.match("./"));
+    ok = !!(c && await caches.match("./") && (EP === "webgpu" ? await c.match(CFG.gpu) : await c.match(CFG.cpu) && await c.match(CFG.wasm)));
     if (ok && navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   } catch (e) {}
   box.hidden = false;
@@ -403,8 +603,6 @@ async function offlineStatus() {
 
 async function boot() {
   try {
-    if (!window.ort) throw new Error("앱을 다 받지 못했어요. 인터넷에 연결하고 다시 열어 주세요");
-    if (!window.DecompressionStream) throw new Error("브라우저가 오래됐어요. 휴대폰을 업데이트해 주세요");
     $("lock").hidden = $("keep").hidden = true; $("bar").hidden = false;
     say("준비하고 있어요. 처음 한 번만 오래 걸려요.");
     await load(p => { $("bar").firstElementChild.style.width = p * 100 + "%"; });
@@ -413,7 +611,7 @@ async function boot() {
     let again = null;
     try { again = sessionStorage.getItem("fp-again"); sessionStorage.removeItem("fp-again"); } catch (e) {}
     say(again === "photo" ? "설정을 바꿨어요. 사진을 다시 골라 주세요." : "카메라로 바위 표면을 비추면 발자국을 바로 표시해요.");
-    $("setting").textContent = "실행 방식: " + engine + " " + SIZE + (mem.get("error") ? " (바꾼 이유: " + mem.get("error") + ")" : "");
+    $("setting").textContent = "실행 방식: " + engine + " " + SIZE + (EP === "webgpu" ? " · 메모리 " + session.megabytes + "MB" : "") + (mem.get("error") ? " (바꾼 이유: " + mem.get("error") + ")" : "");
     offlineStatus();
     if (again === "cam") startCamera();
   } catch (e) {
@@ -421,7 +619,7 @@ async function boot() {
     const m = e && e.message;
     if (m === "NEEDPW") { ask("비밀번호를 입력하면 시작해요."); return; }
     if (m === "BADPW") { password = ""; ask("비밀번호가 맞지 않아요. 다시 입력해 주세요."); $("pw").select(); return; }
-    if (session || /webgpu|gpu|adapter|device|memory/i.test(m || "")) { if (stepDown(e, "")) return; }
+    if (gpuWork && stepDown(e, "")) return;
     console.error(e); say("준비하지 못했어요: " + (m || e));
   }
 }

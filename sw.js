@@ -1,13 +1,15 @@
 /* 앱 화면은 저장해 둔 것을 먼저 쓴다. 새 버전은 큰 파일까지 다 받은 뒤에만 바뀐다 */
-const VERSION = "footprint-49c09188a1", BIG = "footprint-big", BIG_FILES = ["model.enc?v=1c398ccc71", "ort-wasm.gz?v=b3dbd488c1"];
+const VERSION = "footprint-4a261a1034", BIG = "footprint-big", BIG_FILES = ["model.gpu.enc?v=954d63f295", "cpu-model.enc?v=a276a56c5c", "cpu-wasm.gz?v=67619cf823"];
 const SHELL = ["./", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png",
-  "ort.webgpu.min.js", "ort-wasm-simd-threaded.asyncify.mjs"];
+  "ort.wasm.min.js", "ort-wasm-simd-threaded.mjs"];
 self.addEventListener("install", e => e.waitUntil((async () => {
   const c = await caches.open(VERSION);
   await c.addAll(SHELL.map(u => new Request(u, {cache: "reload"})));
   const big = await caches.open(BIG);
-  if ((await big.keys()).length)
-    for (const u of BIG_FILES) if (!(await big.match(u))) await big.add(new Request(u, {cache: "reload"}));
+  const old = (await big.keys()).map(q => new URL(q.url).pathname);
+  if (old.length)                                  // 쓰던 폰이면 새 모델도 미리 받는다. CPU용은 쓰던 폰만
+    for (const [i, u] of BIG_FILES.entries())
+      if ((i === 0 || old.includes(new URL(u, self.registration.scope).pathname)) && !(await big.match(u))) await big.add(new Request(u, {cache: "reload"}));
   await self.skipWaiting();
 })()));
 self.addEventListener("activate", e => e.waitUntil((async () => {
