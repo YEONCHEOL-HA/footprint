@@ -12,7 +12,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="발자국 찾기">
-<script>window.CFG = {"locked": true, "model": "model_1280.enc?v=c857ef2e7c", "wasm": "ort-wasm.gz?v=b3dbd488c1"};</script>
+<script>window.CFG = {"locked": true, "model": "model.enc?v=1c398ccc71", "wasm": "ort-wasm.gz?v=b3dbd488c1"};</script>
 <style>
 :root{--bg:#1c1a17;--panel:#282521;--line:#443f38;--text:#f3efe8;--sub:#b9b1a4;--mark:#ffc23d;--on:#231a02}
 *{box-sizing:border-box}
@@ -24,7 +24,7 @@ body{background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,"Apple S
 #intro{position:absolute;inset:0;background:var(--bg);display:flex;flex-direction:column;justify-content:center;gap:14px;padding:28px;max-width:520px;margin:auto}
 #intro h1{font-size:28px;line-height:1.25;margin:0;letter-spacing:-.02em}
 #intro p{margin:0;color:var(--sub)}
-#intro #credit{font-size:13px}
+#intro #credit,#intro #setting{font-size:13px}
 #keep{color:var(--sub);font-size:15px;display:flex;gap:8px;align-items:center}
 #keep input{width:20px;height:20px;accent-color:var(--mark)}
 #intro #offline{color:var(--text);border-left:3px solid var(--mark);padding-left:12px}
@@ -68,6 +68,7 @@ button:focus-visible,.btn:focus-within,input:focus-visible{outline:3px solid #ff
     <p id="offline" role="status" hidden></p>
     <button id="install" hidden>앱으로 설치</button>
     <p>사진과 카메라 화면은 이 기기 안에서만 처리되고 어디에도 전송되지 않아요.</p>
+    <p id="setting"></p>
     <p id="credit">이 모델은 과학기술정보통신부의 재원으로 한국지능정보사회진흥원의 지원을 받아 구축된 "공룡발자국 화석 이미지 데이터"를 활용해 학습했습니다. 데이터 출처: AI 허브(aihub.or.kr)</p>
   </div>
 </div>
@@ -84,10 +85,39 @@ button:focus-visible,.btn:focus-within,input:focus-visible{outline:3px solid #ff
 <script>
 "use strict";
 const params = new URLSearchParams(location.search);
-const SIZE = 1280;                                // 학습한 크기와 같게
+/* 폰마다 GPU가 버티는 크기가 달라서, 큰 것부터 써 보고 안 되면 한 단계씩 낮춘다. 찾은 단계는 기기에 기억한다 */
+const STEPS = [["webgpu", 1280], ["webgpu", 960], ["webgpu", 800], ["webgpu", 640], ["wasm", 640]];
+const mem = {
+  get(k) { try { return localStorage.getItem("fp-" + k); } catch (e) { return null; } },
+  set(k, v) { try { v === null ? localStorage.removeItem("fp-" + k) : localStorage.setItem("fp-" + k, v); } catch (e) {} }
+};
+const forced = [640, 800, 960, 1280].includes(+params.get("size")) ? +params.get("size") : 0;   // ?size=960 처럼 직접 정하기
+const pinned = params.has("cpu") || forced;
+if (params.has("reset") || mem.get("model") !== CFG.model) { mem.set("step", null); mem.set("busy", null); mem.set("error", null); mem.set("model", CFG.model); }
+let step = Math.min(STEPS.length - 1, +mem.get("step") || 0);
+if (!pinned && mem.get("busy") !== null) {          // 지난번에 분석하다가 페이지가 통째로 죽었다
+  step = Math.min(STEPS.length - 1, Math.max(step, +mem.get("busy") + 1));
+  mem.set("step", step); mem.set("busy", null); mem.set("error", "메모리 부족으로 다시 열림");
+}
+if (!navigator.gpu || params.has("cpu")) step = STEPS.length - 1;
+const EP = params.has("cpu") ? "wasm" : STEPS[step][0], SIZE = forced || STEPS[step][1];
+const busy = on => { if (!pinned && EP === "webgpu") mem.set("busy", on ? step : null); };
+addEventListener("pagehide", () => busy(false));
+document.addEventListener("visibilitychange", () => busy(!document.hidden && mode === "live"));
+
+/* 이 단계로는 안 되니 한 단계 낮추고 새로 연다. 새로 열어야 GPU와 메모리가 깨끗해진다 */
+function stepDown(e, again) {
+  busy(false);
+  if (pinned || step >= STEPS.length - 1) return false;
+  mem.set("error", EP + " " + SIZE + ": " + String(e && e.message || e).slice(0, 160)); mem.set("step", step + 1);
+  try { sessionStorage.setItem("fp-again", again); } catch (x) {}
+  stopCamera(); setMode("idle"); say("이 폰에 맞는 설정을 찾고 있어요. 잠시만 기다려 주세요.");
+  setTimeout(() => location.reload(), 300);
+  return true;
+}
+
 const $ = id => document.getElementById(id);
 const video = $("video"), photo = $("photo"), overlay = $("overlay");
-const forceCpu = params.has("cpu");   // 주소 뒤에 ?cpu 를 붙이면 CPU로만 실행
 const scratch = {};
 let mode = "idle", dets = [], token = 0, stream = null, engine = "", fps = 0, chain = Promise.resolve();
 
@@ -163,18 +193,22 @@ async function load(onProgress) {
   }
   sealed = sealed || await download(CFG.model, p => onProgress(.45 + p * .55));
   const bytes = LOCKED ? await unlock(sealed) : sealed;
-  const tries = !forceCpu && navigator.gpu ? ["webgpu", "wasm"] : ["wasm"];
-  let last;
-  for (const ep of tries) {
-    try {
-      const s = await ort.InferenceSession.create(bytes.slice(), {executionProviders: [ep], graphOptimizationLevel: "all"});
-      const warm = new ort.Tensor("float32", new Float32Array(3 * SIZE * SIZE), [1, 3, SIZE, SIZE]);
-      await s.run({[s.inputNames[0]]: warm});         // 첫 실행은 느리므로 미리 한 번 돌려 둔다
-      engine = ep === "webgpu" ? "GPU" : "CPU"; sealed = null;
-      return session = s;
-    } catch (e) { last = e; console.warn(ep + " 실행 실패", e); }
-  }
-  throw last;
+  busy(true);
+  const s = await ort.InferenceSession.create(bytes.slice(), {executionProviders: [EP], graphOptimizationLevel: "all",
+    freeDimensionOverrides: {batch: 1, height: SIZE, width: SIZE}});
+  engine = EP === "webgpu" ? "GPU" : "CPU"; session = s; sealed = null;
+  await run(new Float32Array(3 * SIZE * SIZE));       // 첫 실행은 느리므로 미리 한 번 돌려 둔다
+  return s;
+}
+
+/* GPU가 멈추면 오류 없이 끝나지 않을 때가 있어 시간 제한을 둔다 */
+let runs = 0;                                      // 첫 실행은 준비 때문에 오래 걸릴 수 있다
+async function run(data) {
+  const job = session.run({[session.inputNames[0]]: new ort.Tensor("float32", data, [1, 3, SIZE, SIZE])});
+  if (EP !== "webgpu") return job;
+  let t;
+  const limit = new Promise((_, no) => { t = setTimeout(() => no(new Error("GPU가 응답하지 않음")), runs++ ? 15000 : 45000); });
+  try { return await Promise.race([job, limit]); } finally { clearTimeout(t); }
 }
 
 /* 원본 비율을 지키며 정사각형에 넣고(남는 곳은 회색) 모델 입력으로 바꾼다 */
@@ -224,8 +258,8 @@ function decode(t, p, sw, sh) {
 /* 한 번에 하나씩만 실행한다 */
 function detect(src, sw, sh) {
   const job = chain.then(async () => {
-    const s = session, size = SIZE, p = prepare(src, sw, sh, size);
-    const r = await s.run({[s.inputNames[0]]: new ort.Tensor("float32", p.f, [1, 3, size, size])});
+    const s = session, p = prepare(src, sw, sh, SIZE);
+    const r = await run(p.f);
     return decode(r[s.outputNames[0]], p, sw, sh);
   });
   chain = job.catch(() => {});
@@ -254,7 +288,7 @@ function render() {
   paint(ctx, w, h, list);
   const text = mode === "busy" ? "분석 중…" : "발자국 " + list.length + "개";
   if ($("count").textContent !== text) $("count").textContent = text;
-  $("info").textContent = mode === "live" ? (fps >= 1 || !fps ? "초당 " + fps.toFixed(1) + "회" : (1 / fps).toFixed(1) + "초에 1회") + " · " + engine : engine;
+  $("info").textContent = mode === "live" ? (fps >= 1 || !fps ? "초당 " + fps.toFixed(1) + "회" : (1 / fps).toFixed(1) + "초에 1회") + " · " + engine + " " + SIZE : engine + " " + SIZE;
 }
 
 function setMode(m) {
@@ -270,7 +304,7 @@ function setMode(m) {
 }
 
 function stopCamera() {
-  token++;
+  token++; busy(false);
   if (stream) stream.getTracks().forEach(t => t.stop());
   stream = null; video.srcObject = null;
 }
@@ -292,7 +326,7 @@ async function startCamera() {
       : "카메라를 열지 못했어요. 다른 앱이 쓰고 있는지 확인하거나 사진 고르기를 쓰세요.");
     return;
   }
-  dets = []; fps = 0; setMode("live");
+  dets = []; fps = 0; setMode("live"); busy(true);
   let prev = performance.now();
   while (my === token) {
     if (document.hidden || video.readyState < 2) { await new Promise(r => setTimeout(r, 200)); prev = performance.now(); continue; }
@@ -300,7 +334,7 @@ async function startCamera() {
       const d = await detect(video, video.videoWidth, video.videoHeight);
       if (my !== token) return;
       dets = d;
-    } catch (e) { fail(e); return; }
+    } catch (e) { if (my === token && !stepDown(e, "cam")) fail(e); return; }
     const now = performance.now(), f = 1000 / (now - prev);
     fps = fps ? fps * .8 + f * .2 : f; prev = now;
     render();
@@ -317,12 +351,12 @@ async function analyze(src, sw, sh) {
   const s = Math.min(1, 2560 / Math.max(sw, sh));
   photo.width = Math.round(sw * s); photo.height = Math.round(sh * s);
   photo.getContext("2d").drawImage(src, 0, 0, photo.width, photo.height);
-  stopCamera(); dets = []; setMode("busy"); render();
+  stopCamera(); dets = []; setMode("busy"); render(); busy(true);
   await new Promise(r => setTimeout(r, 30));       // "분석 중" 표시가 먼저 보이게
   try {
     dets = await detect(photo, photo.width, photo.height);
-    setMode("photo"); render();
-  } catch (e) { fail(e); }
+    busy(false); setMode("photo"); render();
+  } catch (e) { if (!stepDown(e, "photo")) fail(e); }
 }
 
 $("cam").onclick = () => { if (mode === "live") { stopCamera(); setMode("idle"); say("카메라를 켜거나 사진을 골라 주세요."); } else startCamera(); };
@@ -375,13 +409,19 @@ async function boot() {
     say("준비하고 있어요. 처음 한 번만 오래 걸려요.");
     await load(p => { $("bar").firstElementChild.style.width = p * 100 + "%"; });
     $("bar").hidden = true; $("cam").disabled = false; $("pick").classList.remove("off");
-    say("카메라로 바위 표면을 비추면 발자국을 바로 표시해요.");
+    busy(false);
+    let again = null;
+    try { again = sessionStorage.getItem("fp-again"); sessionStorage.removeItem("fp-again"); } catch (e) {}
+    say(again === "photo" ? "설정을 바꿨어요. 사진을 다시 골라 주세요." : "카메라로 바위 표면을 비추면 발자국을 바로 표시해요.");
+    $("setting").textContent = "실행 방식: " + engine + " " + SIZE + (mem.get("error") ? " (바꾼 이유: " + mem.get("error") + ")" : "");
     offlineStatus();
+    if (again === "cam") startCamera();
   } catch (e) {
     $("bar").hidden = true;
     const m = e && e.message;
     if (m === "NEEDPW") { ask("비밀번호를 입력하면 시작해요."); return; }
     if (m === "BADPW") { password = ""; ask("비밀번호가 맞지 않아요. 다시 입력해 주세요."); $("pw").select(); return; }
+    if (session || /webgpu|gpu|adapter|device|memory/i.test(m || "")) { if (stepDown(e, "")) return; }
     console.error(e); say("준비하지 못했어요: " + (m || e));
   }
 }

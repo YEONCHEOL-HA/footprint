@@ -1,5 +1,5 @@
 /* 앱 화면은 저장해 둔 것을 먼저 쓴다. 새 버전은 큰 파일까지 다 받은 뒤에만 바뀐다 */
-const VERSION = "footprint-1ccf947540", BIG = "footprint-big", BIG_FILES = ["model_1280.enc?v=c857ef2e7c", "ort-wasm.gz?v=b3dbd488c1"];
+const VERSION = "footprint-49c09188a1", BIG = "footprint-big", BIG_FILES = ["model.enc?v=1c398ccc71", "ort-wasm.gz?v=b3dbd488c1"];
 const SHELL = ["./", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png",
   "ort.webgpu.min.js", "ort-wasm-simd-threaded.asyncify.mjs"];
 self.addEventListener("install", e => e.waitUntil((async () => {
