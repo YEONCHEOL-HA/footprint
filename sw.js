@@ -1,5 +1,5 @@
 /* 앱 화면은 저장해 둔 것을 먼저 쓴다. 새 버전은 큰 파일까지 다 받은 뒤에만 바뀐다 */
-const VERSION = "footprint-0e051e7194", BIG = "footprint-big", BIG_FILES = ["model.gpu.enc?v=fed842242b", "cpu-model.enc?v=871254a5d0", "cpu-wasm.gz?v=67619cf823"];
+const VERSION = "footprint-cdbd45b025", BIG = "footprint-big", BIG_FILES = ["model.gpu.enc?v=fed842242b", "cpu-model.enc?v=871254a5d0", "cpu-wasm.gz?v=67619cf823"];
 const SHELL = ["./", "manifest.webmanifest", "icon-180.png", "icon-192.png", "icon-512.png",
   "ort.wasm.min.js", "ort-wasm-simd-threaded.mjs"];
 self.addEventListener("install", e => e.waitUntil((async () => {
@@ -22,6 +22,10 @@ self.addEventListener("fetch", e => {
   if (e.request.method !== "GET" || new URL(e.request.url).origin !== location.origin) return;
   e.respondWith((async () => {
     const c = await caches.open(VERSION);
+    if (/icon-\d+\.png|manifest/.test(e.request.url)) {      // 아이콘은 인터넷이 되면 항상 새것을 쓴다
+      try { const r = await fetch(e.request, {cache: "no-cache"}); if (r.ok) return r; } catch (x) {}
+      return (await c.match(e.request, {ignoreSearch: true})) || Response.error();
+    }
     const hit = e.request.mode === "navigate" ? await c.match("./") : await c.match(e.request);
     return hit || fetch(e.request);
   })());
